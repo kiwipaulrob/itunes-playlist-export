@@ -45,11 +45,13 @@ function Read-IniFile {
             $value = $value -replace '^"(.*)"$', '$1'
             $value = $value -replace "^'(.*)'$", '$1'
             
-            # Convert string values to appropriate types
+            # Convert string values to appropriate types (negatives included:
+            # SilenceThresholdDB=-60 / TargetLUFS=-16.0 must type as numbers,
+            # not stay strings that only work via downstream coercion).
             if ($value -eq 'true') { $value = $true }
             elseif ($value -eq 'false') { $value = $false }
-            elseif ($value -match '^\d+$') { $value = [int]$value }
-            elseif ($value -match '^\d+\.?\d*$') { $value = [double]$value }
+            elseif ($value -match '^-?\d+$') { $value = [int]$value }
+            elseif ($value -match '^-?\d+\.?\d*$') { $value = [double]$value }
             
             if ($currentSection) {
                 $config[$currentSection][$key] = $value
@@ -94,6 +96,29 @@ $EQ_PresenceDB      = $iniConfig["EQ"]["EQ_PresenceDB"]
 $EQ_HiShelfHz       = $iniConfig["EQ"]["EQ_HiShelfHz"]
 $EQ_HiShelfDB       = $iniConfig["EQ"]["EQ_HiShelfDB"]
 
+# -- Validate required keys: missing keys yield $null silently (StrictMode
+# is Off) and corrupt downstream ffmpeg arguments (e.g. a null bitrate drops
+# -b:a). Fail fast with the full list instead.
+$requiredIni = @{
+    "Paths.PlaylistDir"        = $PlaylistDir
+    "Paths.OutputDir"          = $OutputDir
+    "Paths.FfmpegPath"         = $FfmpegPath
+    "Audio.OutputBitrate"      = $OutputBitrate
+    "Audio.ChannelLayout"      = $ChannelLayout
+    "Audio.SilenceThresholdDB" = $SilenceThresholdDB
+    "ReplayGain.ApplyReplayGain" = $ApplyReplayGain
+    "ReplayGain.TargetLUFS"      = $TargetLUFS
+    "ReplayGain.LimiterCeiling"  = $LimiterCeiling
+    "EQ.ApplyEQ"                 = $ApplyEQ
+}
+$missingIni = @($requiredIni.GetEnumerator() | Where-Object { $null -eq $_.Value } | ForEach-Object { $_.Key })
+if ($missingIni.Count -gt 0) {
+    Write-Host "ERROR: missing required settings in export-playlists.ini:" -ForegroundColor Red
+    $missingIni | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    Read-Host "Press Enter to exit"
+    exit 1
+}
+
 # -- Auto-detect CPU cores if $ParallelJobs not explicitly set ----------------
 if ($ParallelJobs -eq 0) {
     try {
@@ -105,6 +130,13 @@ if ($ParallelJobs -eq 0) {
         Write-Host "Could not auto-detect CPU cores, using default: 4" -ForegroundColor Yellow
         $ParallelJobs = 4
     }
+}
+
+# Clamp: an unchecked INI value (e.g. 200) would spawn 200 runspaces/ffmpegs.
+$maxParallel = [Math]::Max(1, [Environment]::ProcessorCount)
+if ($ParallelJobs -lt 1 -or $ParallelJobs -gt $maxParallel) {
+    Write-Host "WARNING: ParallelJobs=$ParallelJobs out of range; clamping to $maxParallel" -ForegroundColor Yellow
+    $ParallelJobs = [Math]::Min([Math]::Max(1, $ParallelJobs), $maxParallel)
 }
 
 # -- Global error trap ---------------------------------------------------------
@@ -337,7 +369,7 @@ function Measure-TrackLUFS {
     # Use System.Diagnostics.Process to reliably capture ffmpeg stderr
     $pinfo = New-Object System.Diagnostics.ProcessStartInfo
     $pinfo.FileName               = $FfmpegExe
-    $pinfo.Arguments              = "-hide_banner -i `"$FilePath`" -af ebur128=peak=true -f null -"
+    $pinfo.Arguments              = "-hide_banner -nostdin -i `"$FilePath`" -af ebur128=peak=true -f null -"
     $pinfo.RedirectStandardError  = $true
     $pinfo.RedirectStandardOutput = $false
     $pinfo.UseShellExecute        = $false
@@ -350,7 +382,9 @@ function Measure-TrackLUFS {
     # Match the summary line: "    I:         -14.5 LUFS"
     if ($stderr -match 'Integrated loudness:\s+I:\s+([-\w.]+)\s+LUFS') {
         if ($Matches[1] -eq '-inf') {
-            return -70.0  # Return safe floor value for pure silence
+            # Pure silence: exclude from the album average ($null), do NOT
+            # count a -70 floor that drags the mean down and inflates gain.
+            return $null
         }
         return [double]$Matches[1]
     }
@@ -589,27 +623,41 @@ foreach ($playlistFile in $playlistFiles) {
         
         $processedCount = 0
 
+        $phase1Results = @()
         $tracksToProcess | ForEach-Object -Parallel {
-            . ([scriptblock]::Create($using:measureFuncDef))
-            $i       = $_
-            $src     = ($using:trackPaths)[$i]
-            $missing = -not (Test-Path -LiteralPath $src)
-            $lufs    = $null
+            $i = $_
+            try {
+                . ([scriptblock]::Create($using:measureFuncDef))
+                $src     = ($using:trackPaths)[$i]
+                $missing = -not (Test-Path -LiteralPath $src)
+                $lufs    = $null
 
-            if (-not $missing) {
-                $lufs = Measure-TrackLUFS -FilePath $src -FfmpegExe $using:ffExe
+                if (-not $missing) {
+                    $lufs = Measure-TrackLUFS -FilePath $src -FfmpegExe $using:ffExe
+                }
+
+                [PSCustomObject]@{ Index = $i; Path = $src; LUFS = $lufs; Missing = $missing; ErrorMsg = $null }
             }
-
-            [PSCustomObject]@{ Index = $i; Path = $src; LUFS = $lufs; Missing = $missing }
+            catch {
+                # Worker threw: return an explicit error result instead of
+                # silently vanishing from the stream.
+                [PSCustomObject]@{ Index = $i; Path = ($using:trackPaths)[$i]; LUFS = $null; Missing = $false; ErrorMsg = $_.Exception.Message }
+            }
         } -ThrottleLimit $ParallelJobs | ForEach-Object {
+            $phase1Results += $_
             $r = $_
             $trackNum = $r.Index + 1
             $leaf     = Split-Path $r.Path -Leaf
-            $pctComplete = [int](($processedCount / $tracksToProcess.Count) * 100)
-            
+            $processedCount++
+            $pctComplete = [int](($processedCount / [Math]::Max(1, $tracksToProcess.Count)) * 100)
+
             Write-Progress -Activity "Phase 1: Measuring loudness" -Status "Track $trackNum of $totalTracks" -PercentComplete $pctComplete
             
-            if ($r.Missing) {
+            if ($r.ErrorMsg) {
+                Write-Host "    [$trackNum/$totalTracks] WARNING: loudness worker error for $leaf`: $($r.ErrorMsg)" -ForegroundColor Yellow
+                $lufsValues[$r.Index] = $null
+            }
+            elseif ($r.Missing) {
                 Write-Host "    [$trackNum/$totalTracks] WARNING: File not found: $leaf" -ForegroundColor Yellow
                 $lufsValues[$r.Index] = $null
             }
@@ -623,6 +671,9 @@ foreach ($playlistFile in $playlistFiles) {
             }
         }
         Write-Progress -Activity "Phase 1: Measuring loudness" -Completed
+        if ($phase1Results.Count -ne $tracksToProcess.Count) {
+            Write-Host "  WARNING: Phase 1 returned $($phase1Results.Count) of $($tracksToProcess.Count) results — some tracks errored inside workers." -ForegroundColor Yellow
+        }
 
         # Calculate album gain from all measured LUFS (including loaded ones)
         $validLUFS = @($lufsValues | Where-Object { $null -ne $_ })
@@ -683,10 +734,15 @@ foreach ($playlistFile in $playlistFiles) {
             }
         }
 
-        # Build ffmpeg audio filter chain
+        # Build ffmpeg audio filter chain. ORDER MATTERS:
+        #  1. silence removal FIRST on the un-gained signal (its threshold is
+        #     absolute dBFS — applying album gain first shifts the noise floor
+        #     above the threshold and silence survives / quiet passages eaten)
+        #  2. EQ, 3. mono downmix + compensation, 4. album gain,
+        #  5. limiter LAST (anything after the limiter can re-clip above it)
         $silStart    = "silenceremove=start_periods=1:start_duration=0.3:start_threshold=${SilenceThresholdDB}dB:detection=rms"
         $silEnd      = "areverse,silenceremove=start_periods=1:start_duration=0.3:start_threshold=${SilenceThresholdDB}dB:detection=rms,areverse"
-        $filterChain = "volume=${AlbumGainStr}dB,${silStart},${silEnd}"
+        $filterChain = "${silStart},${silEnd}"
 
         if ($ApplyEQ) {
             $filterChain += ",highpass=f=$EQ_HighpassHz"
@@ -695,24 +751,26 @@ foreach ($playlistFile in $playlistFiles) {
             $filterChain += ",highshelf=f=${EQ_HiShelfHz}:width_type=s:width=1:g=$EQ_HiShelfDB"
         }
 
-        # Peak limiter - prevents clipping from gain boost and EQ
-        $filterChain += ",alimiter=limit=${LimiterCeiling}:attack=5:release=50:level=false"
-
-        # Add mono downmix with intelligent pan filter if needed
+        # Mono downmix with intelligent pan filter if needed
         if ($ChannelLayout -eq "mono") {
-            # Option 1: Production Save - hotter sum (0.6*L + 0.6*R) to recover width loss
-            # Includes frequency compensation: -1.5dB at 300Hz, +2.5dB at 3kHz
+            # Hotter sum (0.6*L + 0.6*R) to recover width loss.
+            # Includes frequency compensation: -1.5dB at 300Hz, +2.5dB at 3kHz.
+            # MUST precede the limiter (the sum can add ~+1.6dB on correlated content).
             $filterChain += ",pan=mono|c0=0.6*c0+0.6*c1"
             $filterChain += ",equalizer=f=300:width_type=o:w=1:g=-1.5"
             $filterChain += ",equalizer=f=3000:width_type=o:w=1.2:g=2.5"
         }
+
+        # Album gain, then peak limiter LAST
+        $filterChain += ",volume=${AlbumGainStr}dB"
+        $filterChain += ",alimiter=limit=${LimiterCeiling}:attack=5:release=50:level=false"
 
         # Encode to a temp name, verify, then rename — an interrupted encode
         # must never leave a truncated file under the final name.
         $tmpPath = "$outPath.partial"
         if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
         $LASTEXITCODE = 1
-        $ffOutput = & $FfmpegExe -hide_banner -y `
+        $ffOutput = & $FfmpegExe -hide_banner -nostdin -y `
             -i $SrcPath `
             -map 0:a `
             -af $filterChain `
@@ -755,7 +813,9 @@ foreach ($playlistFile in $playlistFiles) {
     $encodedOK  = 0
     $encodedErr = 0
 
+    $phase2Results = @()
     $tracksToProcess | ForEach-Object -Parallel {
+        try {
         . ([scriptblock]::Create($using:encodeFuncDef))
         Encode-TrackMP3 `
             -Index $_ `
@@ -776,7 +836,12 @@ foreach ($playlistFile in $playlistFiles) {
             -OutputBitrate $using:OutputBitrate `
             -ChannelLayout $using:ChannelLayout `
             -PadWidth $using:padWidth
+        }
+        catch {
+            [PSCustomObject]@{ Index = $_; Status = 'ERROR'; Message = "ERROR: encode worker threw: $($_.Exception.Message)"; OutName = "<worker-error>" }
+        }
     } -ThrottleLimit $ParallelJobs | ForEach-Object {
+        $phase2Results += $_
         $r = $_
         $processedCount++
         $trackNum = $r.Index + 1
@@ -798,6 +863,10 @@ foreach ($playlistFile in $playlistFiles) {
         }
     }
     Write-Progress -Activity "Phase 2: Encoding audio" -Completed
+    if ($phase2Results.Count -ne $tracksToProcess.Count) {
+        $encodedErr += ($tracksToProcess.Count - $phase2Results.Count)
+        Write-Host "  WARNING: Phase 2 returned $($phase2Results.Count) of $($tracksToProcess.Count) results — missing results counted as errors; manifest will not be written." -ForegroundColor Yellow
+    }
 
     # -- Write manifest for next run -------------------------------------------
     # Only record "done" when every expected output exists and is non-empty.
