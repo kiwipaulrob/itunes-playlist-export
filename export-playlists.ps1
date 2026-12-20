@@ -149,9 +149,15 @@ trap {
 # -- Helper: convert iTunes file://localhost/ URL to Windows path --------------
 function ConvertFrom-iTunesPath {
     param([string]$RawPath)
-    $path = $RawPath -replace '^file://localhost/', ''
+    $path = $RawPath
+    # Handle file://localhost/, file:/// and bare file:// forms
+    $path = $path -replace '^file://localhost/', ''
+    $path = $path -replace '^file:///', ''
+    $path = $path -replace '^file://', ''
     $path = [System.Uri]::UnescapeDataString($path)
     $path = $path -replace '/', '\'
+    # UNC-style leftover host (file://host/share -> \host\share)
+    if ($path -match '^\\\\([^\\]+)\\(.+)$') { $path = "\\$($Matches[1])\$($Matches[2])" }
     return $path
 }
 
@@ -204,9 +210,11 @@ function Set-ExportManifest {
 # -- Helper: compute hash of XML or M3U8 file for change detection ---------------
 function Get-PlaylistHash {
     param([string]$FilePath)
-    $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+    # Streamed hash: a full iTunes library XML can be 100s of MB.
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    $hash = $sha256.ComputeHash($bytes)
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try { $hash = $sha256.ComputeHash($fs) }
+    finally { $fs.Dispose() }
     return [Convert]::ToBase64String($hash)
 }
 
@@ -214,9 +222,9 @@ function Get-PlaylistHash {
 function Compare-TrackLists {
     param([string[]]$OldPaths, [string[]]$NewPaths)
     
-    $added    = @()
-    $removed  = @()
-    $unchanged = @()
+    $added     = [System.Collections.Generic.List[string]]::new()
+    $removed   = [System.Collections.Generic.List[string]]::new()
+    $unchanged = [System.Collections.Generic.List[string]]::new()
     
     $oldSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $newSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -227,23 +235,23 @@ function Compare-TrackLists {
     # Find unchanged and modified tracks
     foreach ($oldPath in $OldPaths) {
         if ($newSet.Contains($oldPath)) {
-            $unchanged += $oldPath
+            $unchanged.Add($oldPath)
         } else {
-            $removed += $oldPath
+            $removed.Add($oldPath)
         }
     }
     
     # Find added tracks
     foreach ($newPath in $NewPaths) {
         if (-not $oldSet.Contains($newPath)) {
-            $added += $newPath
+            $added.Add($newPath)
         }
     }
     
     return [PSCustomObject]@{
-        Added      = $added
-        Removed    = $removed
-        Unchanged  = $unchanged
+        Added      = $added.ToArray()
+        Removed    = $removed.ToArray()
+        Unchanged  = $unchanged.ToArray()
         TotalAdded = $added.Count
         TotalRemoved = $removed.Count
     }
@@ -253,9 +261,14 @@ function Compare-TrackLists {
 function Get-M3U8Tracks {
     param([string]$FilePath)
     $tracks = [System.Collections.Generic.List[string]]::new()
+    $baseDir = [System.IO.Path]::GetDirectoryName($FilePath)
     foreach ($line in [System.IO.File]::ReadAllLines($FilePath, [System.Text.Encoding]::UTF8)) {
         $trimmed = $line.Trim()
         if ($trimmed -eq '' -or $trimmed.StartsWith('#')) { continue }
+        # Relative entries resolve against the PLAYLIST's folder, not the CWD
+        if (-not [System.IO.Path]::IsPathRooted($trimmed)) {
+            $trimmed = Join-Path $baseDir $trimmed
+        }
         $tracks.Add($trimmed)
     }
     return $tracks.ToArray()
@@ -320,9 +333,13 @@ function Get-XMLPlaylist {
     while ($i -lt $rootNodes.Count) {
         $node = $rootNodes[$i]
         if ($node.Name -eq 'key' -and $node.InnerText -eq 'Playlists') {
+            if (($i + 1) -ge $rootNodes.Count) { break }
             $playlistsArray = $rootNodes[$i + 1]
             if ($playlistsArray -and $playlistsArray.ChildNodes.Count -gt 0) {
-                $playlistDict = $playlistsArray.ChildNodes[0]
+                # Process every playlist dict (exports typically carry one;
+                # per-playlist exports carry exactly theirs — never silently
+                # ignore siblings). First non-Master wins the name.
+                foreach ($playlistDict in $playlistsArray.ChildNodes) {
                 $pdNodes = $playlistDict.ChildNodes
                 $p = 0
                 while ($p -lt $pdNodes.Count) {
@@ -354,6 +371,7 @@ function Get-XMLPlaylist {
                     }
                     $p++
                 }
+                } # foreach playlistDict
             }
             break
         }
@@ -428,13 +446,13 @@ $playlistFiles = Get-ChildItem -Path $PlaylistDir -File |
     Where-Object { $_.Extension -in @('.m3u8', '.xml') } |
     Sort-Object Name
 
-if ($playlistFiles.Count -eq 0) {
+if (@($playlistFiles).Count -eq 0) {
     Write-Host "No .m3u8 or .xml files found in: $PlaylistDir" -ForegroundColor Yellow
     Read-Host "Press Enter to exit"
     exit 0
 }
 
-Write-Host "Found $($playlistFiles.Count) playlist(s) in: $PlaylistDir" -ForegroundColor Cyan
+Write-Host "Found $(@($playlistFiles).Count) playlist(s) in: $PlaylistDir" -ForegroundColor Cyan
 Write-Host "Output root : $OutputDir" -ForegroundColor Cyan
 
 # -- Process each playlist -----------------------------------------------------
@@ -507,7 +525,7 @@ foreach ($playlistFile in $playlistFiles) {
             if ($action -in @('d', 'D')) {
                 # Delete and recreate
                 Write-Host "  Deleting and recreating folder..."
-                Remove-Item -Path $outputFolder -Recurse -Force
+                Remove-Item -LiteralPath $outputFolder -Recurse -Force
                 New-Item -ItemType Directory -Path $outputFolder | Out-Null
                 $tracksToProcess = @(0..($totalTracks - 1))
                 $loadedLUFS = @()
@@ -541,7 +559,7 @@ foreach ($playlistFile in $playlistFiles) {
             elseif ($action -in @('a', 'A')) {
                 # Re-encode all
                 Write-Host "  Re-encoding all tracks..."
-                Remove-Item -Path $outputFolder -Recurse -Force
+                Remove-Item -LiteralPath $outputFolder -Recurse -Force
                 New-Item -ItemType Directory -Path $outputFolder | Out-Null
                 $tracksToProcess = @(0..($totalTracks - 1))
                 $loadedLUFS = @()
@@ -561,7 +579,7 @@ foreach ($playlistFile in $playlistFiles) {
                 Add-Content -Path $logFile -Value "[$playlistName] SKIPPED (folder exists, user declined overwrite)"
                 continue
             }
-            Remove-Item -Path $outputFolder -Recurse -Force
+            Remove-Item -LiteralPath $outputFolder -Recurse -Force
             New-Item -ItemType Directory -Path $outputFolder | Out-Null
             $tracksToProcess = @(0..($totalTracks - 1))
             $loadedLUFS = @()
@@ -584,7 +602,7 @@ foreach ($playlistFile in $playlistFiles) {
     if ($totalTracks -eq 0) {
         Write-Host "  No tracks found in playlist." -ForegroundColor Yellow
         Add-Content -Path $logFile -Value "[$playlistName] ERROR: No tracks found"
-        Remove-Item -Path $outputFolder -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $outputFolder -Force -ErrorAction SilentlyContinue
         continue
     }
 
@@ -619,7 +637,7 @@ foreach ($playlistFile in $playlistFiles) {
         # Measure only tracks in $tracksToProcess
         Write-Host "`n  [Phase 1] Measuring loudness ($($tracksToProcess.Count) tracks of $totalTracks, up to $ParallelJobs at a time)..." -ForegroundColor Yellow
         $measureFuncDef = "function Measure-TrackLUFS { ${function:Measure-TrackLUFS} }"
-        $ffExe          = $FfmpegPath
+        $ffExe          = $FfmpegPath  # passed into parallel workers via $using:
         
         $processedCount = 0
 
@@ -770,7 +788,7 @@ foreach ($playlistFile in $playlistFiles) {
         $tmpPath = "$outPath.partial"
         if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
         $LASTEXITCODE = 1
-        $ffOutput = & $FfmpegExe -hide_banner -nostdin -y `
+        $null = & $FfmpegExe -hide_banner -nostdin -y `
             -i $SrcPath `
             -map 0:a `
             -af $filterChain `
@@ -923,14 +941,14 @@ try {
         $srcFileCount = $srcStats.Count
     }
     $srcSizeGB = [Math]::Round($srcSize / 1GB, 2)
-    $playlistCount = (Get-ChildItem -LiteralPath $OutputDir -Directory).Count
+    $playlistCount = @(Get-ChildItem -LiteralPath $OutputDir -Directory).Count
     
     Write-Host "`n  Source Folder : $OutputDir"
     Write-Host "  Total Size    : $srcSizeGB GB ($srcFileCount files, $playlistCount playlists)"
     
     # List removable drives
     Write-Host "`n  Detecting removable drives..."
-    $volumes = Get-Volume | Where-Object { $_.DriveType -eq 'Removable' }
+    $volumes = @(Get-Volume | Where-Object { $_.DriveType -eq 'Removable' })
     
     if ($volumes.Count -eq 0) {
         Write-Host "  No removable drives detected.`n" -ForegroundColor Yellow
@@ -984,7 +1002,9 @@ try {
             if (-not $selectedDrive) {
                 Write-Host "  Error: No drive selected." -ForegroundColor Red
             } else {
-                $destPath = "$selectedDrive`:"
+                # Mirror/sync into a NAMED SUBFOLDER — never the drive root
+                # (a /MIR to the root would delete unrelated files on the media).
+                $destPath = "$selectedDrive`:\ExportedMusic"
                 $destVolume = Get-Volume -DriveLetter $selectedDrive -ErrorAction SilentlyContinue
                 if (-not $destVolume) {
                     Write-Host "  Error: Drive $destPath not accessible." -ForegroundColor Red
@@ -992,13 +1012,14 @@ try {
                     $destFreeGB = [Math]::Round($destVolume.SizeRemaining / 1GB, 2)
                     $destLabel = if ($destVolume.FileSystemLabel) { $destVolume.FileSystemLabel } else { "(no label)" }
                     
-                    # Get existing files on destination
+                    # Destination size via robocopy LIST mode (/L, no copy):
+                    # full recursive scans of removable media are slow and
+                    # were previously done even when the user chose "Don't sync".
                     $destSize = 0
                     $destFileCount = 0
                     if (Test-Path -LiteralPath $destPath) {
-                        $destStats = Get-ChildItem -LiteralPath $destPath -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
-                        $destSize = $destStats.Sum
-                        $destFileCount = $destStats.Count
+                        $listOut = & robocopy $OutputDir $destPath /L /S /NJH /NJS /NDL /NP 2>&1
+                        $destFileCount = ($listOut | Where-Object { $_ -match '^\s*New File' }).Count
                     }
                     $destSizeGB = [Math]::Round($destSize / 1GB, 2)
                     
@@ -1026,10 +1047,13 @@ try {
                     if ($confirm -in @('y', 'Y')) {
                         Write-Host "`n  Starting robocopy..." -ForegroundColor Yellow
                         
+                        if (-not (Test-Path -LiteralPath $destPath)) {
+                            New-Item -ItemType Directory -Path $destPath -Force | Out-Null
+                        }
                         $robocopyArgs = @(
                             $OutputDir,
                             $destPath,
-                            "/R:1", "/W:1", "/TEE", "/NP", "/NDL"
+                            "/R:3", "/W:5", "/MT:8", "/TEE", "/NP", "/NDL"
                         )
                         
                         if ($phase3Action -in @('s', 'S')) {
@@ -1041,7 +1065,7 @@ try {
                         }
                         
                         # Add log file to end (use forward slash to avoid \r carriage return)
-                        $robocopyArgs += "/UNILOG+:$destPath/robocopy.log"
+                        $robocopyArgs += "/UNILOG+:$destPath\robocopy.log"
                         
                         & robocopy $robocopyArgs
                         $robocopyExitCode = $LASTEXITCODE

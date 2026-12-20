@@ -1,0 +1,4 @@
+*.log
+.export-manifest.json
+export_log.txt
+ffmpeg-*/bin/
