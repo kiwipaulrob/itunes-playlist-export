@@ -126,7 +126,25 @@ function ConvertFrom-iTunesPath {
 # -- Helper: sanitise a string for use as a folder name -----------------------
 function Get-SafeFolderName {
     param([string]$Name)
-    return ($Name -replace '[\\/:*?"<>|]', '_').Trim().TrimEnd(' .')
+    $safe = ($Name -replace '[\\/:*?"<>|]', '_').Trim().TrimEnd(' .')
+    # An all-punctuation/blank playlist name sanitises to "" — Join-Path would
+    # then return the output ROOT itself, and a later recursive delete would
+    # wipe every playlist. Fall back to a GUID so the folder is never the root.
+    if ([string]::IsNullOrWhiteSpace($safe) -or $safe -eq '.' -or $safe -eq '..') {
+        $safe = "playlist-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    }
+    return $safe
+}
+
+# Assert a deletion target is a proper child of the output root before any
+# recursive Remove-Item (defence in depth against empty-name/root targets).
+function Assert-ChildOfOutputRoot {
+    param([string]$Target, [string]$Root)
+    $rootFull   = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    $targetFull = [System.IO.Path]::GetFullPath($Target).TrimEnd('\', '/')
+    if ($targetFull -eq $rootFull -or -not $targetFull.StartsWith($rootFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to operate on '$Target': not a child of output root '$Root'"
+    }
 }
 
 # -- Helper: read manifest JSON file from output folder --------------------------
@@ -411,6 +429,7 @@ foreach ($playlistFile in $playlistFiles) {
 
     $safeName     = Get-SafeFolderName -Name $playlistName
     $outputFolder = Join-Path $OutputDir $safeName
+    Assert-ChildOfOutputRoot -Target $outputFolder -Root $OutputDir
     $totalTracks  = $trackPaths.Count
 
     Write-Host "  Playlist  : $playlistName"
@@ -460,21 +479,30 @@ foreach ($playlistFile in $playlistFiles) {
                 $loadedLUFS = @()
             }
             elseif ($action -in @('n', 'N')) {
-                # Encode only new tracks (but renumber all)
-                Write-Host "  Encoding added tracks only..."
-                # We need to track which indices are new
+                # Encode only added tracks, IN PLACE (never wipe the folder:
+                # unchanged tracks' files must survive; their indices may
+                # also have shifted if tracks were inserted before them, so
+                # re-encode any track whose numbered output name changed).
+                Write-Host "  Encoding added/renumbered tracks only (folder kept)..."
+                $oldPaths = @($existingManifest.EncodedTracks)
+                $padW = [Math]::Max($totalTracks.ToString().Length, 2)
                 $newIndices = @()
                 for ($i = 0; $i -lt $trackPaths.Count; $i++) {
-                    if ($trackPaths[$i] -in $comparison.Added) {
-                        $newIndices += $i
-                    }
+                    $prefix = ($i + 1).ToString().PadLeft($padW, '0')
+                    $expectedName = "$prefix - $([System.IO.Path]::GetFileNameWithoutExtension($trackPaths[$i])).mp3"
+                    $expectedPath = Join-Path $outputFolder $expectedName
+                    $isAdded = $trackPaths[$i] -in $comparison.Added
+                    $outputOk = (Test-Path -LiteralPath $expectedPath) -and ((Get-Item -LiteralPath $expectedPath).Length -gt 0)
+                    if ($isAdded -or -not $outputOk) { $newIndices += $i }
                 }
-                $tracksToProcess = @($newIndices)  # FORCE ARRAY to prevent scalar auto-unboxing
-                # Still remove old files since we're renumbering (if tracks were reordered)
-                Remove-Item -Path $outputFolder -Recurse -Force
-                New-Item -ItemType Directory -Path $outputFolder | Out-Null
-                # Load LUFS from old manifest for album gain calculation
-                $loadedLUFS = $oldManifestLUFS
+                $tracksToProcess = @($newIndices)
+                # Reuse old LUFS for unchanged tracks (album gain). Keyed by
+                # PATH below (B6) — old index no longer matches after inserts.
+                $oldPathLUFS = @{}
+                for ($j = 0; $j -lt $oldPaths.Count; $j++) {
+                    if ($j -lt $oldManifestLUFS.Count) { $oldPathLUFS[$oldPaths[$j]] = $oldManifestLUFS[$j] }
+                }
+                $loadedLUFS = $oldPathLUFS
             }
             elseif ($action -in @('a', 'A')) {
                 # Re-encode all
@@ -512,8 +540,10 @@ foreach ($playlistFile in $playlistFiles) {
         $loadedLUFS = @()
     }
     
-    # Ensure $loadedLUFS is initialized
-    if (-not $PSBoundParameters.ContainsKey('loadedLUFS')) {
+    # Ensure $loadedLUFS is initialized. (Script has no param() block, so
+    # $PSBoundParameters is always empty here — the old ContainsKey guard
+    # unconditionally wiped reused LUFS. A $null check is the correct test.)
+    if ($null -eq $loadedLUFS) {
         $loadedLUFS = @()
     }
 
@@ -534,10 +564,21 @@ foreach ($playlistFile in $playlistFiles) {
         $albumGainDB = 0.0
     }
     else {
-        # Populate LUFS array from loadedLUFS for tracks NOT being re-measured
-        for ($i = 0; $i -lt $loadedLUFS.Count; $i++) {
-            if ($i -notin $tracksToProcess) {
-                $lufsValues[$i] = $loadedLUFS[$i]
+        # Populate LUFS array from loadedLUFS for tracks NOT being re-measured.
+        # Path-keyed ($loadedLUFS may be a hashtable from "N" mode): after
+        # insertions/deletions/reorders, old positions no longer correspond.
+        if ($loadedLUFS -is [System.Collections.IDictionary]) {
+            for ($i = 0; $i -lt $totalTracks; $i++) {
+                if (($i -notin $tracksToProcess) -and $loadedLUFS.ContainsKey($trackPaths[$i])) {
+                    $lufsValues[$i] = $loadedLUFS[$trackPaths[$i]]
+                }
+            }
+        }
+        else {
+            for ($i = 0; $i -lt $loadedLUFS.Count; $i++) {
+                if ($i -notin $tracksToProcess) {
+                    $lufsValues[$i] = $loadedLUFS[$i]
+                }
             }
         }
 
@@ -666,6 +707,11 @@ foreach ($playlistFile in $playlistFiles) {
             $filterChain += ",equalizer=f=3000:width_type=o:w=1.2:g=2.5"
         }
 
+        # Encode to a temp name, verify, then rename — an interrupted encode
+        # must never leave a truncated file under the final name.
+        $tmpPath = "$outPath.partial"
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        $LASTEXITCODE = 1
         $ffOutput = & $FfmpegExe -hide_banner -y `
             -i $SrcPath `
             -map 0:a `
@@ -673,9 +719,10 @@ foreach ($playlistFile in $playlistFiles) {
             -codec:a libmp3lame `
             -b:a $OutputBitrate `
             -map_metadata 0 `
-            $outPath 2>&1
+            $tmpPath 2>&1
 
         if ($LASTEXITCODE -ne 0) {
+            if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
             return [PSCustomObject]@{
                 Index    = $Index
                 Status   = 'ERROR'
@@ -683,6 +730,15 @@ foreach ($playlistFile in $playlistFiles) {
                 OutName  = $outName
             }
         }
+        if (-not (Test-Path -LiteralPath $tmpPath) -or (Get-Item -LiteralPath $tmpPath).Length -eq 0) {
+            return [PSCustomObject]@{
+                Index    = $Index
+                Status   = 'ERROR'
+                Message  = "ERROR: ffmpeg reported success but output missing/empty: $outName"
+                OutName  = $outName
+            }
+        }
+        Move-Item -LiteralPath $tmpPath -Destination $outPath -Force
 
         return [PSCustomObject]@{
             Index    = $Index
@@ -744,6 +800,18 @@ foreach ($playlistFile in $playlistFiles) {
     Write-Progress -Activity "Phase 2: Encoding audio" -Completed
 
     # -- Write manifest for next run -------------------------------------------
+    # Only record "done" when every expected output exists and is non-empty.
+    # A partial/failed run must retry next time, not be cemented as complete.
+    $allOutputsOk = $true
+    $padW2 = [Math]::Max($totalTracks.ToString().Length, 2)
+    for ($i = 0; $i -lt $totalTracks; $i++) {
+        $prefix = ($i + 1).ToString().PadLeft($padW2, '0')
+        $expect = Join-Path $outputFolder "$prefix - $([System.IO.Path]::GetFileNameWithoutExtension($trackPaths[$i])).mp3"
+        if (-not (Test-Path -LiteralPath $expect) -or (Get-Item -LiteralPath $expect).Length -eq 0) {
+            $allOutputsOk = $false
+            break
+        }
+    }
     $manifest = [PSCustomObject]@{
         PlaylistName  = $playlistName
         PlaylistHash  = $playlistHashNow
@@ -753,7 +821,12 @@ foreach ($playlistFile in $playlistFiles) {
         TotalTracks   = $totalTracks
         SourceFormat  = $sourceFormat
     }
-    Set-ExportManifest -OutputFolder $outputFolder -Manifest $manifest
+    if ($allOutputsOk -and $encodedErr -eq 0 -and $missingCount -eq 0) {
+        Set-ExportManifest -OutputFolder $outputFolder -Manifest $manifest
+    } else {
+        Write-Host "  WARNING: encode incomplete (errors=$encodedErr missing=$missingCount outputsVerified=$allOutputsOk) — manifest NOT updated; re-run to retry." -ForegroundColor Yellow
+        Add-Content -Path $logFile -Value "[$playlistName] INCOMPLETE: errors=$encodedErr missing=$missingCount verified=$allOutputsOk (manifest not updated)"
+    }
 
     # -- Log summary -----------------------------------------------------------
     $summary = "[$playlistName] Format=$sourceFormat Total=$totalTracks Encoded=$encodedOK Missing=$missingCount Errors=$encodedErr AlbumGain=${albumGainStr}dB"
